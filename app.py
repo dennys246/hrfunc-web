@@ -1,6 +1,6 @@
 from flask import Flask, request, redirect, url_for, flash, render_template, jsonify, session, Response, has_request_context
 from werkzeug.utils import secure_filename
-import os, json, requests, smtplib, secrets, logging
+import os, re, json, requests, smtplib, secrets, logging
 from email.message import EmailMessage
 from datetime import datetime, timezone
 from threading import Lock
@@ -356,6 +356,37 @@ def experimental_contexts():
 def hrf_upload():
     return render_template("hrf_upload.html")
 
+def neutralize_sources(data):
+    """Replace identifying `estimate_sources` labels in parsed HRF JSON, in place.
+
+    HRfunc 1.3.1 labels each estimate with the scan's full local path, and scripts
+    can use any label, such as a participant ID. Each distinct label becomes
+    `source_N`, the same one throughout the file, so the number of subjects stays
+    visible. Labels that are all `source_N` already are kept.
+    """
+    label_lists = []
+    pending = [data]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            children = []
+            for key, child in value.items():
+                if key == "estimate_sources" and isinstance(child, list):
+                    label_lists.append(child)
+                else:
+                    children.append(child)
+            pending.extend(reversed(children))
+        elif isinstance(value, list):
+            pending.extend(reversed(value))
+
+    labels = dict.fromkeys(str(x) for group in label_lists for x in group if x is not None)
+    if all(re.fullmatch(r"source_[0-9]+", label) for label in labels):
+        return
+    neutral = {label: f"source_{i}" for i, label in enumerate(labels, start=1)}
+    for group in label_lists:
+        group[:] = [None if x is None else neutral[str(x)] for x in group]
+
+
 @app.route("/upload_json", methods=["POST"])
 def upload_json():
     # ---- Simple per-client rate limit ----
@@ -399,6 +430,9 @@ def upload_json():
     except json.JSONDecodeError:
         flash("Invalid JSON content.", "error")
         return redirect(url_for("hrf_upload"))
+
+    # Before anything is forwarded or emailed: the labels can hold local file paths.
+    neutralize_sources(data)
 
     # ---- Merge submission metadata into payload ----
     submission = request.form.to_dict(flat=True)
