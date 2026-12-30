@@ -5,7 +5,8 @@ These tests pin the contract of the upload-forward code in `app.py`:
 - An upload POSTs the augmented JSON to `UPLOAD_URL` with the `x-api-key` header.
 - Service-token (`CF-Access-*`) headers are attached when configured.
 - The forwarded body carries the `_hrf_submission` envelope of submitter metadata.
-- Backend failures (non-200 or transport errors) surface to the user without
+- Only a 200 with `"ok": true` counts as stored; redirects are never followed.
+- Backend failures (unconfirmed responses or transport errors) surface to the user without
   raising — the request still ends in a redirect.
 """
 
@@ -13,7 +14,12 @@ from __future__ import annotations
 
 import email.parser
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
+import pytest
 import responses
 from responses import matchers
 
@@ -155,3 +161,172 @@ def test_unset_upload_url_fails_gracefully(monkeypatch, client, flask_app, sampl
 
     assert response.status_code == 302
     assert any(cat == "error" and "Error contacting API" in msg for cat, msg in _flashes(client))
+
+
+# ---- Success means the backend confirmed it stored the file ----
+
+LOGIN_URL = "https://login.example/login?token=secret-in-query"
+
+
+def _record_emails(monkeypatch, flask_app):
+    """Replace both success emails with recorders; returns the list of sends."""
+    sent = []
+    monkeypatch.setattr(
+        flask_app, "send_confirmation_email", lambda *a, **k: sent.append("confirmation")
+    )
+    monkeypatch.setattr(
+        flask_app, "send_submission_notification", lambda *a, **k: sent.append("notification")
+    )
+    return sent
+
+
+def _assert_reported_as_failure(client, emails):
+    flashes = _flashes(client)
+    assert [cat for cat, _ in flashes] == ["error"], f"expected one error flash, got {flashes}"
+    assert "Upload failed" in flashes[0][1]
+    assert "<" not in flashes[0][1], "a web page was shown to the researcher"
+    assert emails == [], "the submitter was told the upload was received"
+
+
+@responses.activate
+def test_confirmed_upload_is_reported_as_success(monkeypatch, client, flask_app, sample_upload):
+    """The backend's real success body: flash success and send both emails."""
+    _patch_app_config(monkeypatch, flask_app)
+    emails = _record_emails(monkeypatch, flask_app)
+    responses.add(
+        responses.POST, UPLOAD_URL,
+        json={"ok": True, "id": 7, "stored_filename": "study.json"}, status=200,
+    )
+
+    client.post("/upload_json", data=sample_upload(), content_type="multipart/form-data")
+
+    assert [cat for cat, _ in _flashes(client)] == ["success"]
+    assert emails == ["confirmation", "notification"]
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+@responses.activate
+def test_redirect_is_a_failure_and_is_not_followed(
+    monkeypatch, client, flask_app, sample_upload, caplog, status
+):
+    """An access gate can answer with a redirect to its login page. Following
+    it turns the POST into a GET that returns 200, so nothing is stored while the
+    researcher is told it was. It would also send the API key to another host."""
+    _patch_app_config(monkeypatch, flask_app)
+    emails = _record_emails(monkeypatch, flask_app)
+    responses.add(responses.POST, UPLOAD_URL, status=status, headers={"Location": LOGIN_URL})
+    for method in (responses.GET, responses.POST):
+        responses.add(method, LOGIN_URL, body="<html>Sign in</html>", content_type="text/html")
+
+    client.post("/upload_json", data=sample_upload(), content_type="multipart/form-data")
+
+    assert [c.request.url for c in responses.calls] == [UPLOAD_URL]
+    # The operator can see where it pointed, without the query string.
+    assert f"status={status} redirect_host=login.example" in caplog.text
+    assert "secret-in-query" not in caplog.text
+    _assert_reported_as_failure(client, emails)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"body": "<html>Sign in</html>", "content_type": "text/html"},
+        {"body": "", "content_type": "text/plain"},
+        {"json": {"ok": False}},
+        {"json": {"id": 7}},
+        {"json": {"ok": "true"}},
+        {"json": ["ok"]},
+    ],
+    ids=["login-page", "empty", "ok-false", "ok-missing", "ok-string", "not-an-object"],
+)
+@responses.activate
+def test_200_without_confirmation_is_a_failure(
+    monkeypatch, client, flask_app, sample_upload, reply
+):
+    """A 200 alone doesn't prove the backend answered; only `"ok": true` does."""
+    _patch_app_config(monkeypatch, flask_app)
+    emails = _record_emails(monkeypatch, flask_app)
+    responses.add(responses.POST, UPLOAD_URL, status=200, **reply)
+
+    client.post("/upload_json", data=sample_upload(), content_type="multipart/form-data")
+
+    _assert_reported_as_failure(client, emails)
+
+
+@responses.activate
+def test_error_status_is_a_failure_even_if_the_body_says_ok(
+    monkeypatch, client, flask_app, sample_upload
+):
+    _patch_app_config(monkeypatch, flask_app)
+    emails = _record_emails(monkeypatch, flask_app)
+    responses.add(responses.POST, UPLOAD_URL, json={"ok": True}, status=500)
+
+    client.post("/upload_json", data=sample_upload(), content_type="multipart/form-data")
+
+    _assert_reported_as_failure(client, emails)
+
+
+@pytest.mark.parametrize(("status", "body"), [(200, "OK"), (502, " ")])
+@responses.activate
+def test_unhelpful_plain_text_is_replaced(
+    monkeypatch, client, flask_app, sample_upload, status, body
+):
+    """A reason of "OK", or a blank one, would only confuse the researcher."""
+    _patch_app_config(monkeypatch, flask_app)
+    responses.add(responses.POST, UPLOAD_URL, body=body, status=status, content_type="text/plain")
+
+    client.post("/upload_json", data=sample_upload(), content_type="multipart/form-data")
+
+    [(category, message)] = _flashes(client)
+    assert category == "error"
+    assert "did not confirm that it stored your file" in message
+
+
+@responses.activate
+def test_html_error_page_is_not_shown_to_the_researcher(
+    monkeypatch, client, flask_app, sample_upload
+):
+    """The backend's errors are plain text, written to be shown. A gateway's are pages."""
+    _patch_app_config(monkeypatch, flask_app)
+    emails = _record_emails(monkeypatch, flask_app)
+    responses.add(
+        responses.POST, UPLOAD_URL, status=502,
+        body="<html>Bad gateway</html>", content_type="text/html",
+    )
+
+    client.post("/upload_json", data=sample_upload(), content_type="multipart/form-data")
+
+    _assert_reported_as_failure(client, emails)
+
+
+@responses.activate
+def test_backend_reason_is_shown_to_the_researcher(monkeypatch, client, flask_app, sample_upload):
+    """The backend's plain-text reason still reaches the user verbatim."""
+    _patch_app_config(monkeypatch, flask_app)
+    responses.add(
+        responses.POST, UPLOAD_URL, status=503,
+        body="Node is not the write primary", content_type="text/plain; charset=utf-8",
+    )
+
+    client.post("/upload_json", data=sample_upload(), content_type="multipart/form-data")
+
+    assert _flashes(client) == [("error", "Upload failed: Node is not the write primary")]
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        (UPLOAD_URL, UPLOAD_URL),
+        (UPLOAD_URL + "/", UPLOAD_URL),  # the backend answers this with a redirect
+        ("", "None"),
+    ],
+)
+def test_upload_url_is_normalized_at_startup(configured, expected):
+    """Read in a child process, because the URL is resolved when app.py loads."""
+    result = subprocess.run(
+        [sys.executable, "-c", "import app; print(app.UPLOAD_URL)"],
+        cwd=Path(__file__).resolve().parent.parent,
+        env={**os.environ, "HRFUNC_UPLOAD_URL": configured},
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    assert result.stdout.strip() == expected

@@ -30,4 +30,6 @@ python app.py                         # run dev server on :8000
 The test suite lives under `tests/` and uses `responses` to mock outbound
 HTTP, so tests run without needing a live backend. Coverage focuses on the
 upload-forward contract: the `x-api-key` header, service-token (`CF-Access`)
-header propagation, and the `_hrf_submission` envelope sent to the backend.
+header propagation, the `_hrf_submission` envelope sent to the backend, and
+what counts as success: HTTP 200 with `"ok": true` in the JSON body. Redirects are
+never followed, because a login page's 200 would look like a stored upload.
