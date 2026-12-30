@@ -8,7 +8,12 @@ from time import time
 from urllib.parse import urlsplit
 
 app = Flask(__name__)
-app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024
+# The backend stores at most this much JSON per upload, counted after the submission
+# details are added to it.
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+# The whole request is a little larger than the file: the form's other fields travel with it.
+app.config['MAX_CONTENT_LENGTH'] = MAX_UPLOAD_BYTES + 64 * 1024
+TOO_LARGE_MESSAGE = "File too large. Max 5MB, including the submission details added to it."
 
 # app.logger defaults to WARNING under gunicorn in production; bump to INFO so the
 # per-upload forward outcome (logged below) is visible in the production log stream.
@@ -387,6 +392,13 @@ def neutralize_sources(data):
         group[:] = [None if x is None else neutral[str(x)] for x in group]
 
 
+@app.errorhandler(413)
+def request_too_large(_error):
+    """An upload over the size limit gets the form back with a reason, not a bare error page."""
+    flash(TOO_LARGE_MESSAGE, "error")
+    return redirect(url_for("hrf_upload"))
+
+
 @app.route("/upload_json", methods=["POST"])
 def upload_json():
     # ---- Simple per-client rate limit ----
@@ -458,8 +470,10 @@ def upload_json():
 
     augmented_bytes = json.dumps(data, separators=(",", ":")).encode("utf-8")
 
-    if len(original_bytes) > app.config['MAX_CONTENT_LENGTH']:
-        flash("File too large. Max 5MB.", "error")
+    # Measured on what is sent, not on what was uploaded: the backend counts these bytes,
+    # and would refuse the upload only after the researcher had waited for it.
+    if len(augmented_bytes) > MAX_UPLOAD_BYTES:
+        flash(TOO_LARGE_MESSAGE, "error")
         return redirect(url_for("hrf_upload"))
 
     # optional: validate structure
@@ -469,7 +483,15 @@ def upload_json():
 
     # ---- Forward to API ----
     try:
-        resp = forward_to_backend(UPLOAD_URL, filename, augmented_bytes)
+        try:
+            resp = forward_to_backend(UPLOAD_URL, filename, augmented_bytes)
+        except requests.exceptions.Timeout:
+            # The backend may have stored the upload and only been slow to say so. Sending
+            # the same bytes under the same name again is safe: the backend then answers
+            # with the row it already has. Reporting a failure here instead would have the
+            # researcher submit again under a new name, and the upload stored twice.
+            app.logger.warning("upload forward timed out, trying once more filename=%s", filename)
+            resp = forward_to_backend(UPLOAD_URL, filename, augmented_bytes)
     except Exception as e:
         # Transport-level failure (DNS, refused, timeout, unset URL). Log it —
         # otherwise the only trace is a flash the operator never sees.
