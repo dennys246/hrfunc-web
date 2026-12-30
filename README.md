@@ -35,3 +35,6 @@ what counts as success: HTTP 200 with `"ok": true` in the JSON body. Redirects a
 never followed, because a login page's 200 would look like a stored upload. It also
 checks that `estimate_sources` labels, which can hold local file paths or participant
 IDs, become `source_1`, `source_2`, … in both the forwarded and the emailed copy.
+The 5 MB limit is measured on what is forwarded (the file plus the submission details),
+and a forward that times out is sent once more with the same bytes and name, which the
+backend answers with the row it already stored rather than storing it twice.

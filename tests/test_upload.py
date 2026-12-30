@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import requests
 import responses
 from responses import matchers
 
@@ -149,6 +150,7 @@ def test_backend_transport_exception_handled(monkeypatch, client, flask_app, sam
 
     assert response.status_code == 302  # user sees normal redirect, no exception escapes
     assert any(cat == "error" and "Error contacting API" in msg for cat, msg in _flashes(client))
+    assert len(responses.calls) == 1, "only a timeout is tried again"
 
 
 @responses.activate
@@ -390,3 +392,102 @@ def test_neutral_source_labels_keep_their_numbers(monkeypatch, client, flask_app
     content = {"ch": {"estimate_sources": ["source_3", "source_1"]}}
     forwarded, _ = _upload_and_capture(monkeypatch, client, flask_app, sample_upload, content)
     assert forwarded["ch"] == content["ch"]
+
+
+@responses.activate
+def test_timeout_is_tried_once_more_with_the_same_upload(
+    monkeypatch, client, flask_app, sample_upload
+):
+    """The backend may have stored the upload and been slow to answer. Sending the very
+    same bytes under the same name lets it answer with the row it already has; a new
+    name would store the upload twice."""
+    _patch_app_config(monkeypatch, flask_app)
+    responses.add(responses.POST, UPLOAD_URL, body=requests.exceptions.ReadTimeout("slow"))
+    responses.add(
+        responses.POST,
+        UPLOAD_URL,
+        json={"ok": True, "id": 7, "stored_filename": "x.json"},
+        status=200,
+    )
+
+    response = client.post("/upload_json", data=sample_upload(), content_type="multipart/form-data")
+
+    assert response.status_code == 302
+    assert len(responses.calls) == 2
+    first, second = (
+        _extract_json_file_from_multipart(call.request.body, call.request.headers["Content-Type"])
+        for call in responses.calls
+    )
+    assert first == second, "same content, and the same stored_filename inside it"
+    assert first["_hrf_submission"]["stored_filename"]
+    assert any(cat == "success" for cat, _ in _flashes(client))
+    assert not any(cat == "error" for cat, _ in _flashes(client))
+
+
+@responses.activate
+def test_two_timeouts_are_reported_and_not_tried_a_third_time(
+    monkeypatch, client, flask_app, sample_upload
+):
+    _patch_app_config(monkeypatch, flask_app)
+    responses.add(responses.POST, UPLOAD_URL, body=requests.exceptions.ReadTimeout("slow"))
+    responses.add(responses.POST, UPLOAD_URL, body=requests.exceptions.ReadTimeout("slow"))
+
+    response = client.post("/upload_json", data=sample_upload(), content_type="multipart/form-data")
+
+    assert response.status_code == 302
+    assert len(responses.calls) == 2
+    assert any(cat == "error" and "Error contacting API" in msg for cat, msg in _flashes(client))
+
+
+@responses.activate
+def test_refusal_is_not_tried_again(monkeypatch, client, flask_app, sample_upload):
+    _patch_app_config(monkeypatch, flask_app)
+    responses.add(responses.POST, UPLOAD_URL, body="Server is busy.", status=503)
+
+    client.post("/upload_json", data=sample_upload(), content_type="multipart/form-data")
+
+    assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_upload_over_the_limit_once_details_are_added_is_not_forwarded(
+    monkeypatch, client, flask_app, sample_upload
+):
+    """The limit is on what the backend receives. A file just under it grows past it when
+    the form's details are added, and the backend would refuse it after the wait."""
+    _patch_app_config(monkeypatch, flask_app)
+    body = b'{"some": "hrf-content"}'
+    monkeypatch.setattr(flask_app, "MAX_UPLOAD_BYTES", len(body) + 10)
+
+    response = client.post(
+        "/upload_json", data=sample_upload(body), content_type="multipart/form-data"
+    )
+
+    assert response.status_code == 302
+    assert len(responses.calls) == 0
+    assert any(cat == "error" and "File too large" in msg for cat, msg in _flashes(client))
+
+
+@responses.activate
+def test_upload_at_the_limit_is_forwarded(monkeypatch, client, flask_app, sample_upload):
+    _patch_app_config(monkeypatch, flask_app)
+    responses.add(responses.POST, UPLOAD_URL, json={"ok": True, "id": 1}, status=200)
+    monkeypatch.setattr(flask_app, "MAX_UPLOAD_BYTES", 5000)
+
+    client.post("/upload_json", data=sample_upload(), content_type="multipart/form-data")
+
+    assert len(responses.calls) == 1
+
+
+def test_request_larger_than_flask_accepts_gets_the_form_back_with_a_reason(
+    monkeypatch, client, flask_app, sample_upload
+):
+    monkeypatch.setitem(flask_app.app.config, "MAX_CONTENT_LENGTH", 200)
+
+    response = client.post(
+        "/upload_json", data=sample_upload(b'{"a": "' + b"x" * 500 + b'"}'),
+        content_type="multipart/form-data",
+    )
+
+    assert response.status_code == 302
+    assert any(cat == "error" and "File too large" in msg for cat, msg in _flashes(client))
