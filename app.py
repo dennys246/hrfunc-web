@@ -5,6 +5,7 @@ from email.message import EmailMessage
 from datetime import datetime, timezone
 from threading import Lock
 from time import time
+from urllib.parse import urlsplit
 
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024
@@ -18,7 +19,9 @@ API_KEY = os.environ.get("HRFUNC_API_KEY")
 ACCESS_CLIENT_ID = os.environ.get("HRFUNC_ACCESS_CLIENT_ID")
 ACCESS_CLIENT_SECRET = os.environ.get("HRFUNC_ACCESS_CLIENT_SECRET")
 app.secret_key = os.environ.get("SECRET_KEY")
-UPLOAD_URL = os.environ.get("HRFUNC_UPLOAD_URL")
+# No trailing slash: the backend redirects "/upload_json/" to "/upload_json", and
+# redirects are treated as failures (see forward_to_backend).
+UPLOAD_URL = (os.environ.get("HRFUNC_UPLOAD_URL") or "").strip().rstrip("/") or None
 TIMESTAMP_SUFFIX_FORMAT = "%Y-%m-%d_%H-%M-%S"
 RATE_LIMIT_SECONDS = 5
 _last_upload_attempt = {}
@@ -264,7 +267,12 @@ def send_submission_notification(submission_metadata, payload_bytes):
 
 
 def forward_to_backend(url, filename, payload_bytes):
-    """POST the augmented HRF JSON to the configured upload backend."""
+    """POST the augmented HRF JSON to the configured upload backend.
+
+    Redirects are not followed. An access gate can redirect to a login page:
+    following it would turn the POST into a GET that returns 200, and would send
+    the API key to another host.
+    """
     headers = {"x-api-key": API_KEY}
     if ACCESS_CLIENT_ID and ACCESS_CLIENT_SECRET:
         headers["CF-Access-Client-Id"] = ACCESS_CLIENT_ID
@@ -274,6 +282,37 @@ def forward_to_backend(url, filename, payload_bytes):
         files={"jsonFile": (filename, payload_bytes)},
         headers=headers,
         timeout=10,
+        allow_redirects=False,
+    )
+
+
+def backend_confirmed(resp):
+    """True only if the backend says it stored the upload.
+
+    The backend answers a stored upload with 200 and {"ok": true, ...}. A 200 alone
+    isn't enough: a proxy or login page can return one too.
+    """
+    if resp.status_code != 200:
+        return False
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("ok") is True
+
+
+def failure_reason(resp):
+    """What to tell the researcher about an upload that wasn't confirmed.
+
+    The backend's own errors are plain text written to be shown. Anything else (a
+    gateway error or login page, an unexpected body) is not for users.
+    """
+    is_plain_text = resp.headers.get("Content-Type", "").startswith("text/plain")
+    if resp.status_code >= 400 and is_plain_text and resp.text.strip():
+        return resp.text
+    return (
+        "the upload service did not confirm that it stored your file. "
+        "Please try again later, or contact us if this keeps happening."
     )
 
 
@@ -405,7 +444,7 @@ def upload_json():
         return redirect(url_for("hrf_upload"))
 
     # ---- Handle response ----
-    if resp.status_code == 200:
+    if backend_confirmed(resp):
         app.logger.info("upload forwarded OK filename=%s status=200", filename)
         try:
             send_confirmation_email(submission_metadata.get("email"), submission_metadata)
@@ -418,13 +457,15 @@ def upload_json():
         except Exception as e:
             app.logger.warning(f"Email send failed for {filename}: {e}")
     else:
-        # Backend rejected the upload (e.g. 401/403 from the access gate, 5xx).
-        # The likeliest silent failure on a token-gated backend — log it.
+        # Not confirmed as stored: a rejection (401/403 from the access gate, 5xx),
+        # a redirect to a login page, or a 200 that didn't come from the backend.
+        # Only the redirect's host is logged; its query string can carry tokens.
         app.logger.warning(
-            "backend rejected upload filename=%s status=%s body=%.200s",
-            filename, resp.status_code, resp.text,
+            "backend rejected upload filename=%s status=%s redirect_host=%s body=%.200s",
+            filename, resp.status_code,
+            urlsplit(resp.headers.get("Location", "")).netloc or "-", resp.text,
         )
-        flash(f"Upload failed: {resp.text}", "error")
+        flash(f"Upload failed: {failure_reason(resp)}", "error")
 
     return redirect(url_for("hrf_upload"))
 
