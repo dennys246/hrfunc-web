@@ -8,6 +8,7 @@ These tests pin the contract of the upload-forward code in `app.py`:
 - Only a 200 with `"ok": true` counts as stored; redirects are never followed.
 - Backend failures (unconfirmed responses or transport errors) surface to the user without
   raising — the request still ends in a redirect.
+- Source labels that could identify a scan never reach the backend or the notification email.
 """
 
 from __future__ import annotations
@@ -330,3 +331,62 @@ def test_upload_url_is_normalized_at_startup(configured, expected):
         capture_output=True, text=True, check=True, timeout=30,
     )
     assert result.stdout.strip() == expected
+
+
+def _upload_and_capture(monkeypatch, client, flask_app, sample_upload, content):
+    """Upload `content`; return the JSON sent to the backend and the JSON emailed."""
+    _patch_app_config(monkeypatch, flask_app)
+    monkeypatch.setenv("SUBMISSIONS_NOTIFY_EMAIL", "team@example.com")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "site@example.com")
+    sent = []
+    monkeypatch.setattr(flask_app, "_send_email", sent.append)
+    responses.add(responses.POST, UPLOAD_URL, json={"ok": True}, status=200)
+
+    client.post(
+        "/upload_json", data=sample_upload(json.dumps(content).encode()),
+        content_type="multipart/form-data",
+    )
+
+    request = responses.calls[0].request
+    forwarded = _extract_json_file_from_multipart(request.body, request.headers["Content-Type"])
+    attachments = [part for msg in sent for part in msg.iter_attachments()]
+    assert len(attachments) == 1
+    return forwarded, json.loads(attachments[0].get_content())
+
+
+@responses.activate
+def test_identifying_source_labels_are_replaced(monkeypatch, client, flask_app, sample_upload):
+    """Paths and participant IDs are replaced in the forwarded and the emailed copy,
+    with one number per label across channels. Everything else is unchanged."""
+    content = {
+        "S1_D1-hbo-x": {
+            "estimates": [[1.0], [2.0], [3.0]],
+            "estimate_sources": ["/Users/a/P01.snirf", "C:\\data\\P02.snirf", None],
+        },
+        "S1_D1-hbr-x": {"estimates": [[4.0], [5.0]], "estimate_sources": ["C:\\data\\P02.snirf", "P03"]},
+    }
+    forwarded, emailed = _upload_and_capture(monkeypatch, client, flask_app, sample_upload, content)
+
+    assert emailed == forwarded
+    del forwarded["_hrf_submission"]
+    content["S1_D1-hbo-x"]["estimate_sources"] = ["source_1", "source_2", None]
+    content["S1_D1-hbr-x"]["estimate_sources"] = ["source_2", "source_3"]
+    assert forwarded == content
+
+
+@responses.activate
+def test_source_labels_in_a_list_upload_are_replaced(monkeypatch, client, flask_app, sample_upload):
+    """A file whose root is a list is wrapped in `hrf_payload`; its labels are replaced too."""
+    forwarded, emailed = _upload_and_capture(
+        monkeypatch, client, flask_app, sample_upload, [{"estimate_sources": ["/home/a/P01.snirf"]}]
+    )
+    assert emailed == forwarded
+    assert forwarded["hrf_payload"] == [{"estimate_sources": ["source_1"]}]
+
+
+@responses.activate
+def test_neutral_source_labels_keep_their_numbers(monkeypatch, client, flask_app, sample_upload):
+    """Numbers can have gaps (an excluded scan), so neutral labels aren't renumbered."""
+    content = {"ch": {"estimate_sources": ["source_3", "source_1"]}}
+    forwarded, _ = _upload_and_capture(monkeypatch, client, flask_app, sample_upload, content)
+    assert forwarded["ch"] == content["ch"]

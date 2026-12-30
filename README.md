@@ -32,4 +32,6 @@ HTTP, so tests run without needing a live backend. Coverage focuses on the
 upload-forward contract: the `x-api-key` header, service-token (`CF-Access`)
 header propagation, the `_hrf_submission` envelope sent to the backend, and
 what counts as success: HTTP 200 with `"ok": true` in the JSON body. Redirects are
-never followed, because a login page's 200 would look like a stored upload.
+never followed, because a login page's 200 would look like a stored upload. It also
+checks that `estimate_sources` labels, which can hold local file paths or participant
+IDs, become `source_1`, `source_2`, … in both the forwarded and the emailed copy.
